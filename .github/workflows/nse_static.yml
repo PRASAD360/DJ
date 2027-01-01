@@ -8,7 +8,7 @@ on:
 env:
   SOURCE_SPREADSHEET_ID: '1yXyryeFgYIcHiVcOHryEiJz1SxZYYsUkRgRTTcB8Psc'  # Jis sheet mein static URLs hain
   URLS_WS: 'Master Equity, ETF & Reference Lists'                                  # Tab ka naam
-  URLS_RANGE: 'A2:B100'                                 # Column/range jahan URLs hain (e.g. A2:A50 ya B2:B)
+  URLS_RANGE: 'b2:B100'                                 # Column/range jahan URLs hain (e.g. A2:A50 ya B2:B)
   OUTPUT_FOLDER: 'data/nse_csv'                        # GitHub folder path (auto-create + overwrite)
   SKIP_ROWS: '0'                                       # Normal CSV ke liye '0' (top metadata rows skip)
 
