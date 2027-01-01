@@ -1,4 +1,4 @@
-name: 1.Dynamic Historical CSV Symbols to Release (Zero Git History)
+name: 1.NSE Daily Max History to Release
 
 on:
   #schedule:
@@ -6,37 +6,27 @@ on:
   workflow_dispatch:
 
 env:
-  SOURCE_SPREADSHEET_ID: '1VI2JG_lv1aJ_C0yj7_UKAJhslyXAGZ-BL0vqLSBYrj4'
-  CONFIG_WS: 'Config'
-  CONFIG_PERIOD_CELL: 'B1'
-  CONFIG_INTERVAL_CELL: 'B2'
-  COLS_WS: 'Fetch_Columns'
-  COLS_RANGE: 'A1:A10'
-
-  # --- CSV Symbol Source Settings ---
   SYMBOLS_CSV_URL: 'https://github.com/PRASAD360/DJ/releases/download/latest/EQUITY_L.csv'
-  SYMBOL_COLUMN: 'SYMBOL'       # Auto-detect (case-insensitive + spaces trimmed)
-  SERIES_FILTER: 'EQ'           # Comma-separated (e.g. 'EQ' ya 'EQ,BE'); blank '' = saari series
-  MAX_SYMBOLS: '50'             # '50' = safe test; '0' = saare symbols
-  MAX_WORKERS: '5'              # Yahoo 429 block se bachne ke liye 4-6 safe range hai
-  AUTO_ADJUST: 'true'           # 'Adj Close' column chahiye ho toh 'false' karein
-
-  # --- GitHub Release Output Settings ---
-  RELEASE_TAG: 'latest'         # Same Release mein overwrite (alag chahiye toh e.g. 'yf-latest')
-  OUTPUT_PREFIX: 'yf_'          # Filename prefix -> yf_Close.csv, yf_Open.csv (collision se bachne ke liye)
-  OUTPUT_FOLDER: 'data/yf_out'  # Runner ka temp folder (Git mein commit nahi hoga)
+  PERIOD: 'max'
+  INTERVAL: '1d'
+  COLUMNS: 'Open,High,Low,Close,Volume'
+  SERIES_FILTER: 'EQ'           # Blank '' = saari series (Series col na ho to auto-skip)
+  MAX_SYMBOLS: '50'             # Test ke liye '50'; saare symbols ke liye '0'
+  MAX_WORKERS: '5'              # Yahoo 429 se bachne ke liye 4-6 safe range
+  RELEASE_TAG: 'latest'
+  OUTPUT_PREFIX: 'yf_'
 
 permissions:
   contents: write
 
 concurrency:
-  group: yf-csv-release-${{ github.ref_name }}
+  group: yf-daily-max-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  fetch_historical_data:
+  fetch_daily_max:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -44,352 +34,181 @@ jobs:
           python-version: '3.11'
 
       - name: Install Dependencies
-        run: pip install --quiet --no-cache-dir gspread google-auth yfinance pandas pytz requests --disable-pip-version-check
+        run: pip install --quiet --no-cache-dir yfinance pandas requests --disable-pip-version-check
 
-      - name: Fetch Historical Data (CSV URL -> YFinance -> CSV Files)
+      - name: Fetch 1D Max History & Build CSVs
         env:
-          GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - << 'PY'
           import concurrent.futures
           import csv
           import io
-          import json
-          import math
           import os
           import random
           import re
           import subprocess
           import time
           from pathlib import Path
-          from urllib.parse import unquote, urlparse
+          from urllib.parse import unquote
 
-          import gspread
+          import numpy as np
           import pandas as pd
           import requests
           import yfinance as yf
-          from google.oauth2.service_account import Credentials
 
           env = os.environ
-
-          def sanitize_folder(raw: str) -> str:
-              folder = (raw or 'data/yf_out').strip().replace('\\', '/').strip('/')
-              parts = [p for p in folder.split('/') if p not in ('', '.')]
-              if not parts or any(p == '..' for p in parts):
-                  raise ValueError(f'Invalid OUTPUT_FOLDER: {raw}')
-              return '/'.join(parts)
-
-          def safe_col_slug(col_name: str) -> str:
-              s = re.sub(r'[^A-Za-z0-9_-]', '_', col_name.strip())
-              s = re.sub(r'_+', '_', s).strip('_-')
-              return s or 'col'
-
-          # 1. Read Config & Fetch_Columns from Google Sheet (Read-Only, 1 Batch Call)
-          creds = Credentials.from_service_account_info(
-              json.loads(env['GCP_CREDENTIALS']),
-              scopes=['https://www.googleapis.com/auth/spreadsheets.readonly'],
-          )
-          gc = gspread.authorize(creds)
-          source_sh = gc.open_by_key(env['SOURCE_SPREADSHEET_ID'].strip())
-
-          cfg_ws = env['CONFIG_WS'].strip().replace("'", "''")
-          cols_ws = env['COLS_WS'].strip().replace("'", "''")
-          ranges = [
-              f"'{cfg_ws}'!{env['CONFIG_PERIOD_CELL'].strip()}:{env['CONFIG_INTERVAL_CELL'].strip()}",
-              f"'{cols_ws}'!{env['COLS_RANGE'].strip()}",
-          ]
-
-          print('Fetching Config & Columns from Google Sheets (1 API Call)...')
-          batch_data = source_sh.values_batch_get(ranges).get('valueRanges', [])
-
-          def safe_get(idx):
-              return batch_data[idx].get('values', []) if len(batch_data) > idx else []
-
-          cfg_data = safe_get(0)
-          period = (
-              str(cfg_data[0][0]).strip()
-              if len(cfg_data) > 0 and len(cfg_data[0]) > 0 and str(cfg_data[0][0]).strip()
-              else '1mo'
-          )
-          if len(cfg_data) > 1 and len(cfg_data[1]) > 0 and str(cfg_data[1][0]).strip():
-              interval = str(cfg_data[1][0]).strip()
-          elif len(cfg_data) > 0 and len(cfg_data[0]) > 1 and str(cfg_data[0][1]).strip():
-              interval = str(cfg_data[0][1]).strip()
-          else:
-              interval = '1d'
-
-          cols = [str(r[0]).strip() for r in safe_get(1) if r and str(r[0]).strip()]
-          if not cols:
-              raise RuntimeError(f"{env['COLS_WS']}!{env['COLS_RANGE']} mein koi column name nahi mila!")
-
-          # 2. Fetch Symbols from CSV URL (with same-repo Private Release fallback via gh)
-          def load_symbols_from_csv(csv_url: str, pref_col: str, series_filter: str, max_symbols: int):
-              if not csv_url or not csv_url.startswith(('http://', 'https://')):
-                  raise ValueError(f'Valid SYMBOLS_CSV_URL dalein (mila: {csv_url!r})')
-
-              repo_slug = env.get('GITHUB_REPOSITORY', '').strip()
-              sess = requests.Session()
-              sess.headers.update({
-                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-                  'Accept': 'text/csv,text/plain,*/*;q=0.8',
-              })
-              host = (urlparse(csv_url).hostname or '').lower()
-              if host == 'nseindia.com' or host.endswith('.nseindia.com'):
-                  try:
-                      sess.get('https://www.nseindia.com', timeout=(8, 12))
-                  except Exception:
-                      pass
-                  sess.headers['Referer'] = 'https://www.nseindia.com/'
-              elif host == 'niftyindices.com' or host.endswith('.niftyindices.com'):
-                  sess.headers['Referer'] = 'https://www.niftyindices.com/'
-
-              raw = None
-              last_err = 'Unknown error'
-              try:
-                  resp = sess.get(csv_url, timeout=(10, 45))
-                  if resp.status_code == 200 and resp.content:
-                      head = resp.content.lstrip()[:64].lower()
-                      if not head.startswith((b'<!doctype', b'<html')):
-                          raw = resp.content
-                      else:
-                          last_err = 'HTML page mila (private repo ya site block)'
-                  else:
-                      last_err = f'HTTP {resp.status_code}' if resp.status_code != 200 else 'Empty response mila'
-              except requests.RequestException as exc:
-                  last_err = str(exc)
-              finally:
-                  sess.close()
-
-              if raw is None:
-                  m_rel = re.match(
-                      r'^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+)',
-                      csv_url.strip(),
-                  )
-                  if m_rel and repo_slug and m_rel.group(1).lower() == repo_slug.lower():
-                      rel_repo = m_rel.group(1)
-                      rel_tag = unquote(m_rel.group(2))
-                      rel_file = unquote(m_rel.group(3))
-                      print(f"[INFO] Direct URL fetch fail ({last_err}); trying gh release download '{rel_tag}/{rel_file}'...")
-                      dl_dir = Path('/tmp/yf_symbol_input')
-                      dl_dir.mkdir(parents=True, exist_ok=True)
-                      proc = subprocess.run(
-                          [
-                              'gh', 'release', 'download', rel_tag,
-                              '--repo', rel_repo,
-                              '--pattern', rel_file,
-                              '--dir', str(dl_dir),
-                              '--clobber',
-                          ],
-                          capture_output=True,
-                          text=True,
-                          check=False,
-                      )
-                      dl_path = dl_dir / rel_file
-                      if proc.returncode == 0 and dl_path.exists():
-                          raw = dl_path.read_bytes()
-                      else:
-                          raise RuntimeError(f'CSV download fail (HTTP: {last_err}; gh: {proc.stderr.strip()[:250]})')
-                  else:
-                      raise RuntimeError(f'CSV URL download fail: {last_err}')
-
-              text = raw.decode('utf-8-sig', errors='replace')
-              reader = csv.DictReader(io.StringIO(text, newline=''))
-              if not reader.fieldnames:
-                  raise RuntimeError('CSV header row empty mili.')
-
-              norm_headers = {h.strip().lower(): h for h in reader.fieldnames if h and h.strip()}
-              sym_key = None
-              candidates = [pref_col.strip().lower()] if pref_col.strip() else []
-              candidates.extend(['symbol', 'ticker', 'tradingsymbol', 'scrip', 'security id'])
-              for cand in candidates:
-                  if cand in norm_headers:
-                      sym_key = norm_headers[cand]
-                      break
-
-              if not sym_key:
-                  raise RuntimeError(
-                      f'Symbol column {pref_col!r} nahi mili. Available columns: {list(norm_headers.keys())}'
-                  )
-
-              allowed_series = {x.strip().upper() for x in series_filter.split(',') if x.strip()} if series_filter else set()
-              series_key = norm_headers.get('series') if allowed_series else None
-              if allowed_series and not series_key:
-                  print(f"[INFO] CSV mein 'Series' column nahi hai — SERIES_FILTER={series_filter!r} skip kiya.")
-
-              symbols = []
-              seen = set()
-              for row in reader:
-                  if series_key:
-                      ser_val = (row.get(series_key) or '').strip().upper()
-                      if ser_val not in allowed_series:
-                          continue
-                  sym = (row.get(sym_key) or '').strip()
-                  if not sym:
-                      continue
-                  key = sym.upper()
-                  if key not in seen:
-                      seen.add(key)
-                      symbols.append(sym)
-
-              total_found = len(symbols)
-              if max_symbols > 0 and total_found > max_symbols:
-                  print(f'[INFO] Total {total_found} symbols mile; MAX_SYMBOLS={max_symbols} cap apply hua.')
-                  symbols = symbols[:max_symbols]
-              else:
-                  print(f"[CSV] Loaded {total_found} symbol(s) from column '{sym_key.strip()}'.")
-
-              if not symbols:
-                  raise RuntimeError('CSV filter ke baad ek bhi symbol nahi bacha!')
-              return symbols
-
-          csv_url = env.get('SYMBOLS_CSV_URL', '').strip()
-          sym_col_pref = env.get('SYMBOL_COLUMN', 'SYMBOL').strip()
+          csv_url = env['SYMBOLS_CSV_URL'].strip()
+          period = env.get('PERIOD', 'max').strip() or 'max'
+          interval = env.get('INTERVAL', '1d').strip() or '1d'
+          cols = [c.strip() for c in env.get('COLUMNS', 'Open,High,Low,Close,Volume').split(',') if c.strip()]
           series_filter = env.get('SERIES_FILTER', '').strip()
-          max_symbols = max(0, int((env.get('MAX_SYMBOLS', '50').strip() or '0')))
-          max_workers = max(1, min(15, int((env.get('MAX_WORKERS', '5').strip() or '5'))))
-          auto_adjust = env.get('AUTO_ADJUST', 'true').strip().lower() in ('true', '1', 'yes')
+          max_symbols = max(0, int(env.get('MAX_SYMBOLS', '50').strip() or '0'))
+          max_workers = max(1, min(10, int(env.get('MAX_WORKERS', '5').strip() or '5')))
           out_prefix = env.get('OUTPUT_PREFIX', 'yf_')
-          release_tag = env.get('RELEASE_TAG', 'latest').strip() or 'latest'
           repo_slug = env.get('GITHUB_REPOSITORY', '').strip()
 
-          out_folder = sanitize_folder(env.get('OUTPUT_FOLDER', 'data/yf_out'))
-          out_dir = Path(out_folder)
+          out_dir = Path('/tmp/yf_out')
           out_dir.mkdir(parents=True, exist_ok=True)
-          for old_csv in out_dir.glob('*.csv'):
-              old_csv.unlink(missing_ok=True)
+          for f in out_dir.glob('*.csv'):
+              f.unlink(missing_ok=True)
 
-          with open(env['GITHUB_ENV'], 'a', encoding='utf-8') as ef:
-              ef.write(f'SYNC_FOLDER={out_folder}\n')
+          # 1. Load symbols from CSV URL (with private same-repo Release fallback)
+          raw = None
+          last_err = ''
+          try:
+              resp = requests.get(
+                  csv_url,
+                  headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'text/csv,text/plain,*/*'},
+                  timeout=(10, 45),
+              )
+              if resp.status_code == 200 and resp.content and not resp.content.lstrip()[:64].lower().startswith((b'<!doctype', b'<html')):
+                  raw = resp.content
+              else:
+                  last_err = f'HTTP {resp.status_code}' if resp.status_code != 200 else 'HTML/empty response'
+          except requests.RequestException as exc:
+              last_err = str(exc)
 
-          print(f'Config: period={period} | interval={interval} | auto_adjust={auto_adjust} | cols={cols}')
-          print(f'Reading symbols from CSV URL: {csv_url}')
-          raw_symbols = load_symbols_from_csv(csv_url, sym_col_pref, series_filter, max_symbols)
+          if raw is None:
+              m = re.match(r'^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+)', csv_url)
+              if m and repo_slug and m.group(1).lower() == repo_slug.lower():
+                  dl_dir = Path('/tmp/yf_sym_in')
+                  dl_dir.mkdir(parents=True, exist_ok=True)
+                  rel_tag, rel_file = unquote(m.group(2)), unquote(m.group(3))
+                  proc = subprocess.run(
+                      ['gh', 'release', 'download', rel_tag, '--repo', m.group(1), '--pattern', rel_file, '--dir', str(dl_dir), '--clobber'],
+                      capture_output=True, text=True, check=False,
+                  )
+                  dl_path = dl_dir / rel_file
+                  if proc.returncode == 0 and dl_path.exists():
+                      raw = dl_path.read_bytes()
+                  else:
+                      raise RuntimeError(f'CSV download fail (HTTP: {last_err}; gh: {proc.stderr.strip()[:200]})')
+              else:
+                  raise RuntimeError(f'CSV URL download fail: {last_err}')
 
-          # 3. YFinance Multithreaded Fetch (retry + IST timestamp)
-          is_daily_or_higher = interval.lower() in ('1d', '5d', '1wk', '1mo', '3mo')
+          reader = csv.DictReader(io.StringIO(raw.decode('utf-8-sig', errors='replace'), newline=''))
+          if not reader.fieldnames:
+              raise RuntimeError('CSV header empty.')
 
+          headers = {h.strip().lower(): h for h in reader.fieldnames if h and h.strip()}
+          sym_key = next((headers[k] for k in ('symbol', 'ticker', 'tradingsymbol', 'scrip') if k in headers), None)
+          if not sym_key:
+              raise RuntimeError(f'Symbol column nahi mili. Columns: {list(headers.keys())}')
+
+          allowed = {x.strip().upper() for x in series_filter.split(',') if x.strip()} if series_filter else set()
+          series_key = headers.get('series') if allowed else None
+
+          symbols, seen = [], set()
+          for row in reader:
+              if series_key and (row.get(series_key) or '').strip().upper() not in allowed:
+                  continue
+              sym = (row.get(sym_key) or '').strip()
+              if sym and sym.upper() not in seen:
+                  seen.add(sym.upper())
+                  symbols.append(sym)
+
+          if max_symbols > 0:
+              symbols = symbols[:max_symbols]
+          if not symbols:
+              raise RuntimeError('Ek bhi symbol nahi mila.')
+
+          print(f'Fetching {len(symbols)} symbols | period={period} | interval={interval} | workers={max_workers}')
+
+          # 2. Fetch YFinance 1D Max History
           def fetch_one(sym: str):
               up = sym.upper()
               ticker = up if up.endswith(('.NS', '.BO')) or up.startswith('^') else f'{up}.NS'
-              last_err = ''
-              for attempt in range(1, 3):
+              for attempt in (1, 2):
                   try:
                       time.sleep(random.uniform(0.05, 0.25))
-                      df = yf.Ticker(ticker).history(
-                          period=period,
-                          interval=interval,
-                          auto_adjust=auto_adjust,
-                      )
+                      df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=True)
                       if df is None or df.empty:
-                          return sym, None, 'empty'
-                      idx = pd.to_datetime(df.index)
-                      if is_daily_or_higher:
-                          df.index = idx.strftime('%Y-%m-%d')
-                      else:
-                          if idx.tz is None:
-                              idx = idx.tz_localize('UTC')
-                          df.index = idx.tz_convert('Asia/Kolkata').strftime('%Y-%m-%d %H:%M:%S')
+                          return sym, None
+                      idx = df.index
+                      if getattr(idx, 'tz', None) is not None:
+                          idx = idx.tz_convert('Asia/Kolkata')
+                      df.index = idx.strftime('%Y-%m-%d')
                       df = df[~df.index.duplicated(keep='last')]
-                      return sym, df, None
-                  except Exception as exc:
-                      last_err = str(exc)
+                      return sym, df
+                  except Exception:
                       if attempt == 1:
                           time.sleep(random.uniform(1.0, 2.2))
-              return sym, None, last_err or 'error'
+              return sym, None
 
-          master_dfs = {}
-          failed_syms = []
-          print(f'Fetching YFinance data for {len(raw_symbols)} symbol(s) | workers={max_workers}...')
-
+          master_dfs, failed = {}, []
           t0 = time.monotonic()
-          with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-              futures = {executor.submit(fetch_one, s): s for s in raw_symbols}
-              for fut in concurrent.futures.as_completed(futures):
-                  sym, df, err = fut.result()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+              for fut in concurrent.futures.as_completed({ex.submit(fetch_one, s): s for s in symbols}):
+                  sym, df = fut.result()
                   if df is not None:
                       master_dfs[sym] = df
                   else:
-                      failed_syms.append(f'{sym} ({err})')
+                      failed.append(sym)
 
-          elapsed = time.monotonic() - t0
-          print(f'YFinance done in {elapsed:.1f}s -> OK: {len(master_dfs)}/{len(raw_symbols)}')
-          if failed_syms:
-              print(f'Failed/empty ({len(failed_syms)}), sample: ' + ', '.join(failed_syms[:10]))
-
+          print(f'Done in {time.monotonic() - t0:.1f}s | OK: {len(master_dfs)}/{len(symbols)}')
+          if failed:
+              print(f'Failed/empty ({len(failed)}): {", ".join(failed[:10])}')
           if not master_dfs:
-              raise RuntimeError('YFinance se ek bhi symbol ka data nahi mila — Release upload skip kiya.')
+              raise RuntimeError('YFinance se ek bhi symbol ka data nahi mila.')
 
-          # 4. Build Wide-Matrix CSV Files (1 CSV per Column)
-          valid_symbols = [s for s in raw_symbols if s in master_dfs]
-          all_dates = sorted(set().union(*[df.index for df in master_dfs.values()]))
-
-          summary_rows = []
+          # 3. Write Wide-Matrix CSVs (1 file per column)
+          valid_syms = [s for s in symbols if s in master_dfs]
+          written = 0
           for col in cols:
               col_series = {}
-              is_vol = col.lower() == 'volume'
-              for sym in valid_symbols:
+              for sym in valid_syms:
                   df = master_dfs[sym]
-                  actual_col = next((c for c in df.columns if c.lower() == col.lower()), None)
-                  if actual_col is not None:
-                      col_series[sym] = df[actual_col]
-
+                  actual = next((c for c in df.columns if c.lower() == col.lower()), None)
+                  if actual is not None:
+                      col_series[sym] = df[actual]
               if not col_series:
-                  print(f"[SKIP] Column '{col}' kisi symbol ke data mein nahi mili.")
                   continue
 
-              wide_df = pd.DataFrame(col_series).reindex(index=all_dates, columns=valid_symbols)
-              fname = f'{out_prefix}{safe_col_slug(col)}.csv'
-              fpath = out_dir / fname
+              wide = pd.DataFrame(col_series).sort_index()
+              wide = wide[[s for s in valid_syms if s in col_series]]
+              wide = wide.apply(pd.to_numeric, errors='coerce').replace([np.inf, -np.inf], np.nan)
+              if col.lower() == 'volume':
+                  wide = wide.round(0).astype('Int64')
+              else:
+                  wide = wide.round(2)
 
-              with fpath.open('w', encoding='utf-8', newline='') as f:
-                  writer = csv.writer(f, lineterminator='\n')
-                  writer.writerow(['Timestamp'] + valid_symbols)
-                  vals = wide_df.to_numpy(dtype=object)
-                  for i, ts in enumerate(all_dates):
-                      row = [ts]
-                      for v in vals[i]:
-                          if v is None or pd.isna(v):
-                              row.append('')
-                          else:
-                              try:
-                                  fv = float(v)
-                                  if not math.isfinite(fv):
-                                      row.append('')
-                                  elif is_vol and fv.is_integer():
-                                      row.append(int(fv))
-                                  else:
-                                      row.append(round(fv, 2))
-                              except (ValueError, TypeError):
-                                  row.append(str(v))
-                      writer.writerow(row)
+              slug = re.sub(r'[^A-Za-z0-9_-]', '_', col).strip('_-') or 'col'
+              fpath = out_dir / f'{out_prefix}{slug}.csv'
+              wide.to_csv(fpath, index_label='Timestamp', na_rep='')
+              print(f'[OK] {fpath.name} -> {len(wide)} rows x {wide.shape[1]} cols ({fpath.stat().st_size/1024:.1f} KB)')
+              written += 1
 
-              size_kb = fpath.stat().st_size / 1024.0
-              print(f'[CSV OK] {fname} -> {len(all_dates)} rows x {len(valid_symbols)} symbols ({size_kb:.1f} KB)')
-              summary_rows.append((fname, len(all_dates), len(valid_symbols), f'{size_kb:.1f} KB'))
-
-          if not summary_rows:
-              raise RuntimeError('Upload ke liye ek bhi CSV file nahi bani.')
-
-          if env.get('GITHUB_STEP_SUMMARY'):
-              rel_base = f'https://github.com/{repo_slug}/releases/download/{release_tag}' if repo_slug else ''
-              with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as sf:
-                  sf.write(f'### YFinance Release Sync (`{release_tag}` | `{period}` / `{interval}` | `{elapsed:.1f}s`)\n\n')
-                  sf.write(f'Symbols OK: **{len(master_dfs)}/{len(raw_symbols)}**\n\n')
-                  sf.write('| File | Rows | Symbols | Size | URL |\n| :--- | ---: | ---: | ---: | :--- |\n')
-                  for fname, n_rows, n_syms, sz in summary_rows:
-                      url_cell = f'`{rel_base}/{fname}`' if rel_base else '-'
-                      sf.write(f'| `{fname}` | {n_rows} | {n_syms} | {sz} | {url_cell} |\n')
+          if written == 0:
+              raise RuntimeError('Koi CSV file nahi bani.')
           PY
 
       - name: Upload & Overwrite CSVs in GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          FOLDER="${SYNC_FOLDER:-$OUTPUT_FOLDER}"
           shopt -s nullglob
-          FILES=( "$FOLDER"/*.csv )
-
+          FILES=( /tmp/yf_out/*.csv )
           if [ ${#FILES[@]} -eq 0 ]; then
             echo 'Upload ke liye koi CSV file nahi mili.'
             exit 0
