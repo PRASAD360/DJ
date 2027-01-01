@@ -1,4 +1,4 @@
-name: 2.NSE Static CSVs to Repo (Bulletproof)
+name: 2.NSE Static CSVs to Repo (Fast & Stealth)
 
 on:
   #schedule:
@@ -7,10 +7,13 @@ on:
 
 env:
   SOURCE_SPREADSHEET_ID: '1yXyryeFgYIcHiVcOHryEiJz1SxZYYsUkRgRTTcB8Psc'  # Jis sheet mein static URLs hain
-  URLS_WS: 'Master Equity, ETF & Reference Lists'                                  # Tab ka naam
-  URLS_RANGE: 'b2:B100'                                 # Column/range jahan URLs hain (e.g. A2:A50 ya B2:B)
+  URLS_WS: 'NSE_URLs'                                  # Tab ka naam
+  URLS_RANGE: 'B2:B50'                                 # URL range (e.g. A2:A50 ya B2:B)
   OUTPUT_FOLDER: 'data/nse_csv'                        # GitHub folder path (auto-create + overwrite)
-  SKIP_ROWS: '0'                                       # Normal CSV ke liye '0' (top metadata rows skip)
+  SKIP_ROWS: '0'                                       # Normal CSV ke liye '0'
+  MAX_WORKERS: '3'                                     # Fast + safe range: 2 se 3 (zyada mat rakhein)
+  NSE_MIN_DELAY: '0.45'                                # NSE hits ke beech min gap (seconds + jitter)
+  USE_CONDITIONAL_GET: 'false'                         # 'true' = unchanged files skip (304), 'false' = har baar fresh fetch_time_ist
 
 permissions:
   contents: write
@@ -24,30 +27,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout Repo
-        uses: actions/checkout@v4
+      - name: Clone Repo (Fast Shallow Clone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --single-branch --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Dependencies
-        run: pip install gspread google-auth requests --disable-pip-version-check
-
-      - name: Fetch Static CSVs & Stamp Fetch Time
+      - name: Fetch Static CSVs (Parallel + Paced) & Stamp Fetch Time
+        working-directory: repo
         env:
           GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
         run: |
-          python3 - << 'PY'
+          python3 -m venv /tmp/nse_venv
+          /tmp/nse_venv/bin/pip install --quiet --no-cache-dir --prefer-binary gspread google-auth requests --disable-pip-version-check
+          /tmp/nse_venv/bin/python3 - << 'PY'
+          import concurrent.futures
+          import copy
           import csv
           import gzip
           import hashlib
           import io
           import json
           import os
+          import random
           import re
           import sys
+          import threading
           import time
           import zipfile
           from datetime import datetime, timedelta, timezone
@@ -57,12 +63,43 @@ jobs:
           import gspread
           import requests
           from google.oauth2.service_account import Credentials
+          from requests.adapters import HTTPAdapter
 
           env = os.environ
           IST = timezone(timedelta(hours=5, minutes=30))
           FETCH_COL = 'fetch_time_ist'
-          MAX_FILE_BYTES = 90 * 1024 * 1024  # GitHub 100 MB limit safety margin
+          MAX_FILE_BYTES = 90 * 1024 * 1024
           csv.field_size_limit(min(sys.maxsize, 10 * 1024 * 1024))
+
+          MAX_WORKERS = max(1, min(6, int((env.get('MAX_WORKERS', '3').strip() or '3'))))
+          NSE_MIN_DELAY = max(0.0, float((env.get('NSE_MIN_DELAY', '0.45').strip() or '0.45')))
+          USE_COND_GET = env.get('USE_CONDITIONAL_GET', 'false').strip().lower() in ('true', '1', 'yes')
+
+          BASE_HEADERS = {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+              'Accept': 'text/csv,application/zip,application/octet-stream,text/plain;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8',
+              'Accept-Encoding': 'gzip, deflate',  # No 'br' taaki extra brotli lib ki zaroorat na pade
+              'Connection': 'keep-alive',
+              'Sec-CH-UA': '"Chromium";v="128", "Not;A=Brand";v="24", "Google Chrome";v="128"',
+              'Sec-CH-UA-Mobile': '?0',
+              'Sec-CH-UA-Platform': '"Windows"',
+              'Sec-Fetch-Dest': 'document',
+              'Sec-Fetch-Mode': 'navigate',
+              'Sec-Fetch-Site': 'same-site',
+              'Upgrade-Insecure-Requests': '1',
+          }
+
+          RATE_LOCK = threading.Lock()
+          LAST_SLOT = {}
+          COOKIE_LOCK = threading.Lock()
+          SHARED_COOKIES = requests.cookies.RequestsCookieJar()
+          COOKIE_VERSION = 0
+          NAME_LOCK = threading.Lock()
+          META_LOCK = threading.Lock()
+          SESSION_LOCK = threading.Lock()
+          ALL_SESSIONS = []
+          THREAD_LOCAL = threading.local()
 
           def sanitize_folder(raw: str) -> str:
               folder = (raw or 'data/nse_csv').strip().replace('\\', '/').strip('/')
@@ -97,36 +134,93 @@ jobs:
               fname = sanitize_filename(stem)
               return fname if fname.lower().endswith('.csv') else f'{fname}.csv'
 
-          def is_nse(url: str) -> bool:
-              low = url.lower()
-              return 'nseindia.com' in low or 'niftyindices.com' in low
+          def url_host(url: str) -> str:
+              return (urlparse(url).hostname or '').lower()
 
-          def download_bytes(session: requests.Session, url: str) -> bytes:
-              headers = {'Referer': 'https://www.nseindia.com/'} if is_nse(url) else {}
-              last_err = None
-              for attempt in range(1, 4):
+          def is_nse(url: str) -> bool:
+              h = url_host(url)
+              return h == 'nseindia.com' or h.endswith('.nseindia.com') or h == 'niftyindices.com' or h.endswith('.niftyindices.com')
+
+          def host_bucket(url: str):
+              h = url_host(url)
+              if h == 'nseindia.com' or h.endswith('.nseindia.com'):
+                  return 'nse'
+              if h == 'niftyindices.com' or h.endswith('.niftyindices.com'):
+                  return 'niftyindices'
+              return None
+
+          def mirror_url_for(url: str):
+              m = re.match(r'^https?://nsearchives\.nseindia\.com/content/indices/([^/?#]+)$', url.strip(), flags=re.I)
+              if m:
+                  return f'https://www.niftyindices.com/IndexConstituent/{m.group(1)}'
+              return None
+
+          def copy_jar(jar) -> requests.cookies.RequestsCookieJar:
+              new_jar = requests.cookies.RequestsCookieJar()
+              for c in jar:
+                  new_jar.set_cookie(copy.copy(c))
+              return new_jar
+
+          def make_session(with_cookies: bool = True) -> requests.Session:
+              s = requests.Session()
+              adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+              s.mount('https://', adapter)
+              s.mount('http://', adapter)
+              s.headers.update(BASE_HEADERS)
+              if with_cookies:
+                  with COOKIE_LOCK:
+                      s.cookies = copy_jar(SHARED_COOKIES)
+              return s
+
+          def get_thread_session() -> requests.Session:
+              sess = getattr(THREAD_LOCAL, 'session', None)
+              if sess is None:
+                  sess = make_session(with_cookies=True)
+                  with COOKIE_LOCK:
+                      ver = COOKIE_VERSION
+                  THREAD_LOCAL.session = sess
+                  THREAD_LOCAL.cookie_ver = ver
+                  with SESSION_LOCK:
+                      ALL_SESSIONS.append(sess)
+              else:
+                  with COOKIE_LOCK:
+                      cur_ver = COOKIE_VERSION
+                      snap = copy_jar(SHARED_COOKIES) if cur_ver > THREAD_LOCAL.cookie_ver else None
+                  if snap is not None:
+                      sess.cookies = snap
+                      THREAD_LOCAL.cookie_ver = cur_ver
+              return sess
+
+          def wait_for_slot(url: str):
+              bucket = host_bucket(url)
+              if bucket is None or NSE_MIN_DELAY <= 0:
+                  return
+              jitter = random.uniform(0.05, 0.25)
+              with RATE_LOCK:
+                  now = time.monotonic()
+                  scheduled = max(now, LAST_SLOT.get(bucket, 0.0) + NSE_MIN_DELAY + jitter)
+                  LAST_SLOT[bucket] = scheduled
+              delay = scheduled - time.monotonic()
+              if delay > 0:
+                  time.sleep(delay)
+
+          def refresh_nse_cookies(seen_ver: int) -> int:
+              global SHARED_COOKIES, COOKIE_VERSION
+              with COOKIE_LOCK:
+                  if COOKIE_VERSION > seen_ver:
+                      return COOKIE_VERSION
+                  wait_for_slot('https://www.nseindia.com/')
+                  tmp_s = make_session(with_cookies=False)
                   try:
-                      resp = session.get(url, headers=headers, timeout=60)
-                      if resp.status_code == 200:
-                          raw = resp.content
-                          head = raw.lstrip()[:20].lower()
-                          if head.startswith((b'<!doctype', b'<html')):
-                              raise RuntimeError('HTML page mila (Akamai/bot-block ya galat URL).')
-                          if not raw:
-                              raise RuntimeError('Empty file mili.')
-                          return raw
-                      last_err = f'HTTP {resp.status_code}'
-                      if resp.status_code in (403, 429, 500, 502, 503, 504) and attempt < 3:
-                          time.sleep(attempt * 3)
-                          continue
-                      resp.raise_for_status()
-                  except requests.RequestException as exc:
-                      last_err = str(exc)
-                      if attempt < 3:
-                          time.sleep(attempt * 3)
-                          continue
-                      raise
-              raise RuntimeError(f'Download failed: {last_err}')
+                      tmp_s.get('https://www.nseindia.com', timeout=(8, 12))
+                      if len(tmp_s.cookies) > 0:
+                          SHARED_COOKIES = copy_jar(tmp_s.cookies)
+                          COOKIE_VERSION += 1
+                  except Exception as exc:
+                      print(f'Cookie refresh warning: {exc}')
+                  finally:
+                      tmp_s.close()
+                  return COOKIE_VERSION
 
           def extract_text(raw: bytes, url: str):
               path_low = url.split('?', 1)[0].lower()
@@ -145,31 +239,102 @@ jobs:
                   next(reader, None)
 
               rows = []
+              max_cols = 0
               for row in reader:
                   cleaned = [c.strip() for c in row]
                   if any(cleaned):
                       rows.append(cleaned)
+                      if len(cleaned) > max_cols:
+                          max_cols = len(cleaned)
 
               if not rows:
                   raise RuntimeError('CSV parse hone ke baad empty mili.')
 
-              max_cols = max(len(r) for r in rows)
               buf = io.StringIO(newline='')
               writer = csv.writer(buf, lineterminator='\n')
-
-              writer.writerow([FETCH_COL] + rows[0] + [''] * (max_cols - len(rows[0])))
+              h = rows[0]
+              writer.writerow([FETCH_COL] + (h + [''] * (max_cols - len(h)) if len(h) < max_cols else h))
               for r in rows[1:]:
-                  writer.writerow([fetch_ts] + r + [''] * (max_cols - len(r)))
-
+                  writer.writerow([fetch_ts] + (r + [''] * (max_cols - len(r)) if len(r) < max_cols else r))
               return buf.getvalue().encode('utf-8'), len(rows), max_cols + 1
 
+          def fetch_single_url(target_url: str, prev_meta=None):
+              nse_flag = is_nse(target_url)
+              last_err = 'Unknown error'
+
+              for attempt in range(1, 4):
+                  # Last attempt on NSE tries a fresh cookie-less request (kabhi-kabhi flagged cookie ki jagah clean GET chal jaata hai)
+                  use_clean = nse_flag and attempt == 3
+                  sess = make_session(with_cookies=False) if use_clean else get_thread_session()
+                  seen_ver = COOKIE_VERSION if use_clean else getattr(THREAD_LOCAL, 'cookie_ver', 0)
+
+                  headers = {}
+                  if nse_flag:
+                      headers['Referer'] = 'https://www.niftyindices.com/' if 'niftyindices.com' in url_host(target_url) else 'https://www.nseindia.com/'
+                  if prev_meta and attempt == 1:
+                      if prev_meta.get('etag'):
+                          headers['If-None-Match'] = prev_meta['etag']
+                      if prev_meta.get('last_modified'):
+                          headers['If-Modified-Since'] = prev_meta['last_modified']
+
+                  wait_for_slot(target_url)
+                  try:
+                      resp = sess.get(target_url, headers=headers, timeout=(10, 45))
+                      if resp.status_code == 304:
+                          return 'NOT_MODIFIED', None, resp.headers
+
+                      if resp.status_code == 200:
+                          raw = resp.content
+                          if not raw:
+                              raise RuntimeError('Empty file mili.')
+                          head = raw.lstrip()[:64].lower()
+                          if head.startswith((b'<!doctype', b'<html')):
+                              last_err = 'HTML block/challenge page mila.'
+                              if nse_flag and attempt < 3:
+                                  if not use_clean:
+                                      refresh_nse_cookies(seen_ver)
+                                  time.sleep(attempt * 1.5 + random.uniform(0.3, 1.0))
+                                  continue
+                              raise RuntimeError(last_err)
+                          return 'OK', raw, resp.headers
+
+                      last_err = f'HTTP {resp.status_code}'
+                      if resp.status_code == 404:
+                          raise RuntimeError('HTTP 404 (File nahi mili / holiday).')
+
+                      if resp.status_code in (401, 403, 429, 500, 502, 503, 504) and attempt < 3:
+                          if nse_flag and resp.status_code in (401, 403) and not use_clean:
+                              refresh_nse_cookies(seen_ver)
+                          wait_s = attempt * 1.8 + random.uniform(0.4, 1.2)
+                          if resp.status_code == 429:
+                              ra = resp.headers.get('Retry-After', '').strip()
+                              if ra.isdigit():
+                                  wait_s = min(15.0, max(wait_s, float(ra)))
+                          time.sleep(wait_s)
+                          continue
+                      raise RuntimeError(last_err)
+                  except requests.RequestException as exc:
+                      last_err = str(exc)
+                      if attempt < 3:
+                          time.sleep(attempt * 1.5 + random.uniform(0.3, 0.9))
+                          continue
+                  finally:
+                      if use_clean:
+                          sess.close()
+
+              raise RuntimeError(f'Failed after retries: {last_err}')
+
           # 1. Read URLs from Google Sheet in 1 API Call
+          sheet_id = env.get('SOURCE_SPREADSHEET_ID', '').strip()
+          if not sheet_id or sheet_id == 'YOUR_SOURCE_SPREADSHEET_ID':
+              raise ValueError('Top-level env mein valid SOURCE_SPREADSHEET_ID dalein.')
+
           creds = Credentials.from_service_account_info(
               json.loads(env['GCP_CREDENTIALS']),
               scopes=['https://www.googleapis.com/auth/spreadsheets.readonly'],
           )
           gc = gspread.authorize(creds)
-          sh = gc.open_by_key(env['SOURCE_SPREADSHEET_ID'].strip())
+          sh = gc.open_by_key(sheet_id)
           ws = sh.worksheet(env['URLS_WS'].strip())
 
           print(f"Fetching URLs from {env['URLS_WS']}!{env['URLS_RANGE']} (1 API Call)...")
@@ -194,70 +359,130 @@ jobs:
           with open(env['GITHUB_ENV'], 'a', encoding='utf-8') as ef:
               ef.write(f'SYNC_FOLDER={out_folder}\n')
 
-          # 2. Download Session + NSE Warm-up
-          session = requests.Session()
-          session.headers.update({
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-              'Accept': 'text/csv,application/zip,application/octet-stream,*/*',
-              'Accept-Language': 'en-US,en;q=0.9',
-          })
+          meta_path = out_dir / '.sync_meta.json'
+          sync_meta = {}
+          if USE_COND_GET and meta_path.exists():
+              try:
+                  sync_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+              except Exception:
+                  sync_meta = {}
+
+          # 2. Single NSE Cookie Warm-up (before parallel threads)
           if any(is_nse(u) for u in urls):
-              try:
-                  session.get('https://www.nseindia.com', timeout=15)
-              except Exception as exc:
-                  print(f'NSE warm-up warning (continuing): {exc}')
+              print('Warming up NSE session cookies once...')
+              refresh_nse_cookies(-1)
 
-          # 3. Fetch, Stamp, Save (Overwrite same filename)
-          print(f'Downloading {len(urls)} unique URL(s) into {out_folder}/ ...')
+          # 3. Parallel Download with Per-Host Pacing
+          print(f'Syncing {len(urls)} URL(s) | workers={MAX_WORKERS} | nse_delay={NSE_MIN_DELAY}s | cond_get={USE_COND_GET}')
           used_names = {}
-          ok_count = 0
-          summary_rows = []
+          results_map = {}
 
-          for idx, url in enumerate(urls):
-              if idx > 0 and is_nse(url):
-                  time.sleep(1.0)
+          def process_one(idx: int, url: str):
+              prev_meta = None
+              if USE_COND_GET:
+                  entry = sync_meta.get(url)
+                  if entry and entry.get('fname') and (out_dir / entry['fname']).exists():
+                      prev_meta = entry
+
+              source_used = url
               try:
-                  raw = download_bytes(session, url)
-                  fetch_ts = datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')
-                  text, inner_name = extract_text(raw, url)
-                  out_bytes, total_rows, total_cols = stamp_csv(text, fetch_ts, skip_rows)
+                  status, raw, resp_headers = fetch_single_url(url, prev_meta=prev_meta)
+              except Exception as primary_exc:
+                  alt_url = mirror_url_for(url)
+                  if alt_url:
+                      print(f'Primary failed ({primary_exc}); trying mirror: {alt_url}')
+                      status, raw, resp_headers = fetch_single_url(alt_url, prev_meta=prev_meta)
+                      source_used = alt_url
+                  else:
+                      raise
 
-                  if len(out_bytes) > MAX_FILE_BYTES:
-                      raise RuntimeError(f'File {len(out_bytes)/(1024*1024):.1f} MB > 90 MB limit.')
+              if status == 'NOT_MODIFIED':
+                  fname = prev_meta['fname']
+                  with NAME_LOCK:
+                      used_names[fname.lower()] = url
+                  msg = '304 Unchanged (skipped download)'
+                  print(f'[304] {fname} -> {msg}')
+                  return 'OK', fname, msg
 
-                  fname = derive_csv_filename(url, inner_name)
+              fetch_ts = datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')
+              text, inner_name = extract_text(raw, source_used)
+              out_bytes, total_rows, total_cols = stamp_csv(text, fetch_ts, skip_rows)
+
+              if len(out_bytes) > MAX_FILE_BYTES:
+                  raise RuntimeError(f'File {len(out_bytes)/(1024*1024):.1f} MB > 90 MB limit.')
+
+              base_fname = derive_csv_filename(url, inner_name)
+              with NAME_LOCK:
+                  fname = base_fname
                   if fname.lower() in used_names and used_names[fname.lower()] != url:
                       fname = f"{fname[:-4]}_{hashlib.md5(url.encode('utf-8')).hexdigest()[:6]}.csv"
                   used_names[fname.lower()] = url
 
                   dest = out_dir / fname
                   status_word = 'Overwritten' if dest.exists() else 'Created'
-                  tmp = out_dir / f'.{fname}.tmp'
+                  tmp = out_dir / f'.{fname}.{threading.get_ident()}.tmp'
                   tmp.write_bytes(out_bytes)
                   os.replace(tmp, dest)
 
-                  msg = f'{status_word} | {total_rows} rows x {total_cols} cols | {fetch_ts}'
-                  print(f'[OK] {fname} -> {msg}')
-                  summary_rows.append(('OK', fname, msg))
-                  ok_count += 1
-              except Exception as exc:
-                  err = str(exc)
-                  print(f'::warning::[FAIL] {url} -> {err}')
-                  summary_rows.append(('FAIL', url, err))
+              if USE_COND_GET:
+                  with META_LOCK:
+                      sync_meta[url] = {
+                          'fname': fname,
+                          'etag': resp_headers.get('ETag', ''),
+                          'last_modified': resp_headers.get('Last-Modified', ''),
+                          'fetched_at': fetch_ts,
+                      }
 
+              via = ' (mirror)' if source_used != url else ''
+              msg = f'{status_word}{via} | {total_rows} rows x {total_cols} cols | {fetch_ts}'
+              print(f'[OK] {fname} -> {msg}')
+              return 'OK', fname, msg
+
+          ok_count = 0
+          t0 = time.monotonic()
+          try:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+                  futs = {ex.submit(process_one, idx, u): (idx, u) for idx, u in enumerate(urls)}
+                  for fut in concurrent.futures.as_completed(futs):
+                      idx, url = futs[fut]
+                      try:
+                          st, nm, dt = fut.result()
+                          results_map[idx] = (st, nm, dt)
+                          if st == 'OK':
+                              ok_count += 1
+                      except Exception as exc:
+                          err = str(exc)
+                          print(f'::warning::[FAIL] {url} -> {err}')
+                          results_map[idx] = ('FAIL', url, err)
+          finally:
+              for s in ALL_SESSIONS:
+                  try:
+                      s.close()
+                  except Exception:
+                      pass
+
+          if USE_COND_GET:
+              meta_tmp = out_dir / '.sync_meta.json.tmp'
+              meta_tmp.write_text(json.dumps(sync_meta, indent=2, sort_keys=True), encoding='utf-8')
+              os.replace(meta_tmp, meta_path)
+
+          elapsed = time.monotonic() - t0
           if env.get('GITHUB_STEP_SUMMARY'):
               with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as sf:
-                  sf.write(f'### NSE CSV Sync (`{out_folder}`)\n\n| Status | File / URL | Details |\n| :--- | :--- | :--- |\n')
-                  for st, nm, dt in summary_rows:
-                      sf.write(f"| {st} | `{nm}` | {dt.replace('|', '\\|')} |\n")
+                  sf.write(f'### NSE CSV Sync (`{out_folder}` | `{elapsed:.1f}s`)\n\n| Status | File / URL | Details |\n| :--- | :--- | :--- |\n')
+                  for idx in range(len(urls)):
+                      st, nm, dt = results_map[idx]
+                      safe_dt = dt.replace('|', '\\|').replace('\n', ' ')
+                      sf.write(f'| {st} | `{nm}` | {safe_dt} |\n')
 
           if ok_count == 0:
               raise RuntimeError('Ek bhi CSV download nahi hui — commit skip kiya.')
 
-          print(f'Done: {ok_count}/{len(urls)} files ready for commit.')
+          print(f'Done in {elapsed:.1f}s: {ok_count}/{len(urls)} files ready for commit.')
           PY
 
       - name: Commit and Push CSVs
+        working-directory: repo
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -268,5 +493,7 @@ jobs:
           fi
           TS="$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S IST')"
           git commit -m "chore: sync NSE CSVs ($TS)"
-          git pull --rebase origin "${GITHUB_REF_NAME}"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}" || {
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          }
