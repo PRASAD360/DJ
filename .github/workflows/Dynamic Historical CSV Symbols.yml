@@ -11,7 +11,7 @@ env:
   INTERVAL: '1d'
   COLUMNS: 'Open,High,Low,Close,Volume'
   SERIES_FILTER: 'EQ'           # Blank '' = saari series (Series col na ho to auto-skip)
-  MAX_SYMBOLS: '50'             # Test ke liye '50'; saare symbols ke liye '0'
+  MAX_SYMBOLS: '0'             # Test ke liye '50'; saare symbols ke liye '0'
   MAX_WORKERS: '5'              # Yahoo 429 se bachne ke liye 4-6 safe range
   RELEASE_TAG: 'latest'
   OUTPUT_PREFIX: 'yf_'
