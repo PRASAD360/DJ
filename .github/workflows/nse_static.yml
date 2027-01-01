@@ -1,0 +1,272 @@
+name: 2.NSE Static CSVs to Repo (Bulletproof)
+
+on:
+  #schedule:
+    #- cron: '30 13 * * 1-5'  # Mon-Fri 7:00 PM IST
+  workflow_dispatch:
+
+env:
+  SOURCE_SPREADSHEET_ID: '1yXyryeFgYIcHiVcOHryEiJz1SxZYYsUkRgRTTcB8Psc'  # Jis sheet mein static URLs hain
+  URLS_WS: 'Master Equity, ETF & Reference Lists'                                  # Tab ka naam
+  URLS_RANGE: 'A2:B100'                                 # Column/range jahan URLs hain (e.g. A2:A50 ya B2:B)
+  OUTPUT_FOLDER: 'data/nse_csv'                        # GitHub folder path (auto-create + overwrite)
+  SKIP_ROWS: '0'                                       # Normal CSV ke liye '0' (top metadata rows skip)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nse-csv-sync-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  sync_nse_csv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: pip install gspread google-auth requests --disable-pip-version-check
+
+      - name: Fetch Static CSVs & Stamp Fetch Time
+        env:
+          GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
+        run: |
+          python3 - << 'PY'
+          import csv
+          import gzip
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import zipfile
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from urllib.parse import unquote, urlparse
+
+          import gspread
+          import requests
+          from google.oauth2.service_account import Credentials
+
+          env = os.environ
+          IST = timezone(timedelta(hours=5, minutes=30))
+          FETCH_COL = 'fetch_time_ist'
+          MAX_FILE_BYTES = 90 * 1024 * 1024  # GitHub 100 MB limit safety margin
+          csv.field_size_limit(min(sys.maxsize, 10 * 1024 * 1024))
+
+          def sanitize_folder(raw: str) -> str:
+              folder = (raw or 'data/nse_csv').strip().replace('\\', '/').strip('/')
+              parts = [p for p in folder.split('/') if p not in ('', '.')]
+              if not parts or any(p == '..' for p in parts):
+                  raise ValueError(f'Invalid OUTPUT_FOLDER: {raw}')
+              return '/'.join(parts)
+
+          def sanitize_filename(name: str) -> str:
+              clean = re.sub(r'[^A-Za-z0-9._-]', '_', name)
+              clean = re.sub(r'_+', '_', clean).strip('._-')
+              return clean or 'unnamed.csv'
+
+          def derive_csv_filename(url: str, inner_name=None) -> str:
+              base = os.path.basename(unquote(urlparse(url).path))
+              low = base.lower()
+              if low.endswith('.csv.zip'):
+                  stem = base[:-4]
+              elif low.endswith('.csv.gz'):
+                  stem = base[:-3]
+              elif low.endswith(('.zip', '.gz')):
+                  stem = os.path.basename(inner_name) if inner_name else re.sub(r'\.(zip|gz)$', '', base, flags=re.I)
+              elif base:
+                  stem = base
+              else:
+                  stem = f"file_{hashlib.md5(url.encode('utf-8')).hexdigest()[:8]}.csv"
+
+              if not stem.lower().endswith('.csv'):
+                  root, _ = os.path.splitext(stem)
+                  stem = f'{root}.csv' if root else f'{stem}.csv'
+
+              fname = sanitize_filename(stem)
+              return fname if fname.lower().endswith('.csv') else f'{fname}.csv'
+
+          def is_nse(url: str) -> bool:
+              low = url.lower()
+              return 'nseindia.com' in low or 'niftyindices.com' in low
+
+          def download_bytes(session: requests.Session, url: str) -> bytes:
+              headers = {'Referer': 'https://www.nseindia.com/'} if is_nse(url) else {}
+              last_err = None
+              for attempt in range(1, 4):
+                  try:
+                      resp = session.get(url, headers=headers, timeout=60)
+                      if resp.status_code == 200:
+                          raw = resp.content
+                          head = raw.lstrip()[:20].lower()
+                          if head.startswith((b'<!doctype', b'<html')):
+                              raise RuntimeError('HTML page mila (Akamai/bot-block ya galat URL).')
+                          if not raw:
+                              raise RuntimeError('Empty file mili.')
+                          return raw
+                      last_err = f'HTTP {resp.status_code}'
+                      if resp.status_code in (403, 429, 500, 502, 503, 504) and attempt < 3:
+                          time.sleep(attempt * 3)
+                          continue
+                      resp.raise_for_status()
+                  except requests.RequestException as exc:
+                      last_err = str(exc)
+                      if attempt < 3:
+                          time.sleep(attempt * 3)
+                          continue
+                      raise
+              raise RuntimeError(f'Download failed: {last_err}')
+
+          def extract_text(raw: bytes, url: str):
+              path_low = url.split('?', 1)[0].lower()
+              if path_low.endswith('.zip') or raw[:4] == b'PK\x03\x04':
+                  with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                      candidates = [n for n in zf.namelist() if not n.endswith('/') and n.lower().endswith(('.csv', '.dat', '.txt'))]
+                      target = candidates[0] if candidates else next(n for n in zf.namelist() if not n.endswith('/'))
+                      return zf.read(target).decode('utf-8-sig', errors='replace'), target
+              if path_low.endswith('.gz') or raw[:2] == b'\x1f\x8b':
+                  return gzip.decompress(raw).decode('utf-8-sig', errors='replace'), None
+              return raw.decode('utf-8-sig', errors='replace'), None
+
+          def stamp_csv(text: str, fetch_ts: str, skip_rows: int):
+              reader = csv.reader(io.StringIO(text, newline=''))
+              for _ in range(skip_rows):
+                  next(reader, None)
+
+              rows = []
+              for row in reader:
+                  cleaned = [c.strip() for c in row]
+                  if any(cleaned):
+                      rows.append(cleaned)
+
+              if not rows:
+                  raise RuntimeError('CSV parse hone ke baad empty mili.')
+
+              max_cols = max(len(r) for r in rows)
+              buf = io.StringIO(newline='')
+              writer = csv.writer(buf, lineterminator='\n')
+
+              writer.writerow([FETCH_COL] + rows[0] + [''] * (max_cols - len(rows[0])))
+              for r in rows[1:]:
+                  writer.writerow([fetch_ts] + r + [''] * (max_cols - len(r)))
+
+              return buf.getvalue().encode('utf-8'), len(rows), max_cols + 1
+
+          # 1. Read URLs from Google Sheet in 1 API Call
+          creds = Credentials.from_service_account_info(
+              json.loads(env['GCP_CREDENTIALS']),
+              scopes=['https://www.googleapis.com/auth/spreadsheets.readonly'],
+          )
+          gc = gspread.authorize(creds)
+          sh = gc.open_by_key(env['SOURCE_SPREADSHEET_ID'].strip())
+          ws = sh.worksheet(env['URLS_WS'].strip())
+
+          print(f"Fetching URLs from {env['URLS_WS']}!{env['URLS_RANGE']} (1 API Call)...")
+          raw_vals = ws.get(env['URLS_RANGE'].strip(), value_render_option='FORMATTED_VALUE')
+
+          urls, seen = [], set()
+          for row in raw_vals:
+              if row:
+                  u = str(row[0]).strip()
+                  if u.startswith(('http://', 'https://')) and u not in seen:
+                      seen.add(u)
+                      urls.append(u)
+
+          if not urls:
+              raise RuntimeError('Range mein koi valid http/https URL nahi mila!')
+
+          out_folder = sanitize_folder(env.get('OUTPUT_FOLDER', 'data/nse_csv'))
+          skip_rows = max(0, int((env.get('SKIP_ROWS', '0').strip() or '0')))
+          out_dir = Path(out_folder)
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          with open(env['GITHUB_ENV'], 'a', encoding='utf-8') as ef:
+              ef.write(f'SYNC_FOLDER={out_folder}\n')
+
+          # 2. Download Session + NSE Warm-up
+          session = requests.Session()
+          session.headers.update({
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+              'Accept': 'text/csv,application/zip,application/octet-stream,*/*',
+              'Accept-Language': 'en-US,en;q=0.9',
+          })
+          if any(is_nse(u) for u in urls):
+              try:
+                  session.get('https://www.nseindia.com', timeout=15)
+              except Exception as exc:
+                  print(f'NSE warm-up warning (continuing): {exc}')
+
+          # 3. Fetch, Stamp, Save (Overwrite same filename)
+          print(f'Downloading {len(urls)} unique URL(s) into {out_folder}/ ...')
+          used_names = {}
+          ok_count = 0
+          summary_rows = []
+
+          for idx, url in enumerate(urls):
+              if idx > 0 and is_nse(url):
+                  time.sleep(1.0)
+              try:
+                  raw = download_bytes(session, url)
+                  fetch_ts = datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')
+                  text, inner_name = extract_text(raw, url)
+                  out_bytes, total_rows, total_cols = stamp_csv(text, fetch_ts, skip_rows)
+
+                  if len(out_bytes) > MAX_FILE_BYTES:
+                      raise RuntimeError(f'File {len(out_bytes)/(1024*1024):.1f} MB > 90 MB limit.')
+
+                  fname = derive_csv_filename(url, inner_name)
+                  if fname.lower() in used_names and used_names[fname.lower()] != url:
+                      fname = f"{fname[:-4]}_{hashlib.md5(url.encode('utf-8')).hexdigest()[:6]}.csv"
+                  used_names[fname.lower()] = url
+
+                  dest = out_dir / fname
+                  status_word = 'Overwritten' if dest.exists() else 'Created'
+                  tmp = out_dir / f'.{fname}.tmp'
+                  tmp.write_bytes(out_bytes)
+                  os.replace(tmp, dest)
+
+                  msg = f'{status_word} | {total_rows} rows x {total_cols} cols | {fetch_ts}'
+                  print(f'[OK] {fname} -> {msg}')
+                  summary_rows.append(('OK', fname, msg))
+                  ok_count += 1
+              except Exception as exc:
+                  err = str(exc)
+                  print(f'::warning::[FAIL] {url} -> {err}')
+                  summary_rows.append(('FAIL', url, err))
+
+          if env.get('GITHUB_STEP_SUMMARY'):
+              with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as sf:
+                  sf.write(f'### NSE CSV Sync (`{out_folder}`)\n\n| Status | File / URL | Details |\n| :--- | :--- | :--- |\n')
+                  for st, nm, dt in summary_rows:
+                      sf.write(f"| {st} | `{nm}` | {dt.replace('|', '\\|')} |\n")
+
+          if ok_count == 0:
+              raise RuntimeError('Ek bhi CSV download nahi hui — commit skip kiya.')
+
+          print(f'Done: {ok_count}/{len(urls)} files ready for commit.')
+          PY
+
+      - name: Commit and Push CSVs
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$SYNC_FOLDER"
+          if git diff --cached --quiet; then
+            echo 'No changes to commit.'
+            exit 0
+          fi
+          TS="$(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M:%S IST')"
+          git commit -m "chore: sync NSE CSVs ($TS)"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
